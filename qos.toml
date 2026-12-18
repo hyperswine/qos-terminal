@@ -1,0 +1,20 @@
+manifest = 2
+
+[app]
+id = "terminal"
+name = "Terminal"
+version = "1.0.0"
+kind = "desktop"
+
+[build]
+entry = "src/terminal.fpr"
+target = "qos-portable"
+
+[sdk]
+version = "0.9.0"
+
+[permissions]
+"/" = "read"
+"/home" = "write"
+"/tmp" = "write"
+"/sys/log" = "read"
