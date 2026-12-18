@@ -4,7 +4,7 @@
 #
 # The whole world is the URL namespace: `ls` lists what is registered under a
 # prefix, `cat` reads a url, `write`, `append`, `touch`, `mkdir` and `rm` go
-# to the file namespaces (/home, /tmp), `ps` lists the live actors, `logs`
+# to the file namespaces (/home, /tmp), `ps` lists the live actors (the Processes job), `logs`
 # reads the system log. A line is commands separated by `;`, each a pipeline
 # of stages separated by `|`; `let x = <pipeline>` keeps the lines in a
 # variable and `$x` puts them back as words. Pure stages run at once; a
@@ -15,7 +15,7 @@
 #   echo hello world | write /home/hello.txt ; cat /home/hello.txt
 #   let n = ls / | count ; echo there are $n urls
 #
-# Permissions (qos.toml): read /, write /home and /tmp, read /sys/log.
+# Permissions (qos.toml): read /, write /home and /tmp, read /sys/log and /sys/process.
 
 D = use "qos/desktop".
 UI = use "qos/ui".
@@ -129,7 +129,7 @@ drive start input0 m0 =
 
 fetch j m = ({m | token = m.token + 1, busy = True}, [D.Fetch (m.token + 1) j]).
 arrived result m = case result of
-    Ok (D.Lines lines label) -> advance (case m.acc of "logs" :: _ -> lines | other -> fromListing lines m) m
+    Ok (D.Lines lines label) -> advance (case m.acc of "logs" :: _ -> lines | "ps" :: _ -> lines | other -> fromListing lines m) m
   | Ok (D.Text text) -> advance (UI.lines text) m
   | Ok (D.Done note) -> advance [note] m
   | Err why -> (failedLine why m, Nil)
@@ -157,6 +157,7 @@ job word args input m = case word of
   | "mkdir" -> (case args of p :: Nil -> Ok (Some (D.AppendFile "{resolve p m.cwd}/.dir" "")) | other -> Err "mkdir <path>")
   | "rm" -> (case args of p :: Nil -> Ok (Some (D.DeleteFile (resolve p m.cwd))) | other -> Err "rm <path>")
   | "logs" -> Ok (Some (D.Logs (sevOf args)))
+  | "ps" -> (case args of Nil -> Ok (Some D.Processes) | other -> Err "ps takes no arguments")
   | other -> Ok None.
 # `ls` remembers its argument for the listing filter
 textOf Nil input = unlines input.
@@ -171,7 +172,6 @@ pure word args input m = case word of
   | "cd" -> (case args of Nil -> Ok (Nil, {m | cwd = "/home"}) | p :: Nil -> Ok (Nil, {m | cwd = resolve p m.cwd}) | other -> Err "cd <path>")
   | "history" -> Ok (reverse m.hist, m)
   | "vars" -> Ok (map (fn pair -> case pair of (k, v) -> "{k} = {count v} line(s)") m.vars, m)
-  | "ps" -> Ok (actors Unit, m)
   | "uptime" -> Ok ([uptime Unit], m)
   | "clear" -> Ok (Nil, {m | out = Nil})
   | other -> (case Qsh.textStage word args input of Ok lines -> Ok (lines,m) | Err why -> Err why).
@@ -188,12 +188,6 @@ sevOf ("e" :: _) = 2.
 sevOf ("h" :: _) = 3.
 sevOf other = 0.
 uptime u = t = Sys.uptimeMs Unit / 1000; "up {t / 3600}h {D.pad2 (t / 60 % 60)}m {D.pad2 (t % 60)}s".
-actors u = n = Sys.actLive 0; "{n} actors live" :: actorRows 0 n.
-actorRows : (i : Int | measure (n - i)) -> (n : Int) -> List String .
-actorRows i n = if i >= n then Nil else actorRow (Sys.actInfo i) :: actorRows (i + 1) n.
-actorRow (id :: st :: pa :: rest) = "  #{id}  {(if st == 0 then "RUN" else "BLK")}  parent #{pa}".
-actorRow other = "  ?".
-
 # ---- paths ----------------------------------------------------------------------
 resolve p cwd = normalize (if String.len p > 0 and String.at p 0 == 47 then p else "{cwd}/{p}").
 normalize p = joinPath (normGo (split "/" p) Nil).
