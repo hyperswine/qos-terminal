@@ -15,7 +15,20 @@
 #   echo hello world | write /home/hello.txt ; cat /home/hello.txt
 #   let n = ls / | count ; echo there are $n urls
 #
-# Permissions (qos.toml): read /, write /home and /tmp, read /sys/log and /sys/process.
+# Preferences: inputBytes (input line bytes), outputLines (output lines
+# kept) and historyEntries (commands kept). They start as the saved defaults
+# (/services/preferences/terminal, else the ones below) and are live at
+# /run/terminal/SESSION/preferences (`ls /run/terminal` shows the SESSION): `cat` it,
+# or from a system process `write` the whole line back with the current
+# revision, e.g.
+#   write /run/terminal/SESSION/preferences revision=0 inputBytes=512 outputLines=800 historyEntries=100 history=preserve
+# history=preserve refuses to go below what is in use; history=keep-newest
+# drops the oldest output and history to fit. A command is never cut: input
+# bytes may not go below the current input, draft or any kept command. A
+# change also becomes the saved default for new Terminals.
+#
+# Permissions (qos.toml): read /, write /home and /tmp, read /sys/log and
+# /sys/process, write /run (apps' live preferences) and /services/run-policy.
 
 D = use "qos/desktop".
 UI = use "qos/ui".
@@ -24,15 +37,13 @@ S = use "std/string".
 
 Phase = Type (Ready).
 
-# Limits: input line bytes, output lines kept, history entries kept.
-inputBytes = 240.
-outputLines = 400.
-historyEntries = 50.
+# The default limits: input line bytes, output lines kept, history entries kept.
+defaults = {revision = 0, inputBytes = 240, outputLines = 400, historyEntries = 50, keepNewest = True}.
 
-init = ({input = "", out = ["qsh -- a small shell over the namespace; `help` lists the words", ""], hist = Nil, histAt = 0 - 1, draft = "",
+init = ({prefs = defaults, served = "", input = "", out = ["qsh -- a small shell over the namespace; `help` lists the words", ""], hist = Nil, histAt = 0 - 1, draft = "",
          cwd = "/home", vars = Nil, queue = Nil, stages = Nil, acc = Nil, target = "", running = False,
          token = 1, busy = False, phase = Ready, w = 960, h = 530, full = 530, focused = True, down = False, capture = 0 - 1,
-         wheel = 0, scroll = 0, dragY = 0, dragScroll = 0, dragged = False, follow = True}, Nil).
+         wheel = 0, scroll = 0, dragY = 0, dragScroll = 0, dragged = False, follow = True}, [D.Fetch loadToken D.LoadPreferences]).
 
 # ---- the session ------------------------------------------------------------------
 update (D.Resize w h) m = next = UI.resize w (h - promptHeight w h) {m | full = h}; (if m.follow then bottom next else next, Nil).
@@ -52,7 +63,8 @@ update (D.Key k) m | k == D.keyEnd = (bottom {m | follow = True}, Nil).
 update (D.Key k) m | k == D.ctrl D.keyL = ({m | out = Nil, follow = True, scroll = 0}, Nil).
 update (D.Key k) m | k == D.ctrl D.keyU = ({m | input = ""}, Nil).
 update (D.Key k) m = c = D.keyChar k;
-  if String.len c == 0 or String.len c > inputBytes - String.len m.input then (m, Nil) else ({m | input = String.cat m.input c}, Nil).
+  if String.len c == 0 or String.len c > m.prefs.inputBytes - String.len m.input then (m, Nil) else ({m | input = String.cat m.input c}, Nil).
+update (D.Arrived token result) m | token < 0 = preferenceResult token result m.
 update (D.Arrived token result) m = if token != m.token or not m.busy then (m, Nil) else
   arrived result {m | busy = False}.
 update other m = (m, Nil).
@@ -62,14 +74,88 @@ update other m = (m, Nil).
 submit line m | String.len (trim line) == 0 = (m, Nil).
 submit line m | m.running = (say ["(busy: a command is still running)"] m, Nil).
 submit line m =
-  next = say ["$ {line}"] {m | follow = True, hist = take (historyEntries) (line :: m.hist), queue = Nil};
+  next = say ["$ {line}"] {m | follow = True, hist = take m.prefs.historyEntries (line :: m.hist), queue = Nil};
   case Qsh.checked line m.vars of
     Err why -> (failedLine why next, Nil)
   | Ok cmds -> runQueue {next | queue = cmds}.
 
+# ---- preferences ------------------------------------------------------------------
+# The preference jobs have tokens of their own (below zero), apart from the
+# pipeline's.
+loadToken = 0 - 1.
+serveToken = 0 - 2.
+saveToken = 0 - 3.
+answerToken = 0 - 4.
+preferenceResult token result m | token == loadToken =
+  next = case result of
+      Ok (D.Value text) -> (case parsePrefs text of
+          Ok p -> {m | prefs = p}
+        | Err why -> say ["preferences: the saved preferences are not usable ({why}); using the defaults"] {m | prefs = {defaults | revision = savedRevision text}})
+    | Ok D.Missing -> m
+    | Err why -> say ["preferences: no saved preferences ({why}); using the defaults"] m
+    | other -> m;
+  (next, [D.Fetch serveToken (D.ServePreferences schema)]).
+preferenceResult token result m | token == serveToken = case result of
+    Ok (D.Serving url) -> ({m | served = url}, Nil)
+  | Ok (D.PreferenceAsked ask "") -> (m, [answer ask (Ok (prefText m))])
+  | Ok (D.PreferenceAsked ask text) -> (case changed text m of
+      Err why -> (m, [answer ask (Err why)])
+    | Ok fresh -> (fresh, [answer ask (Ok (prefText fresh)), D.Fetch saveToken (D.SavePreferences (encode fresh.prefs))]))
+  | Err why -> (say ["preferences: not live ({why})"] m, Nil)
+  | other -> (m, Nil).
+preferenceResult token result m | token == saveToken = case result of
+    Err why -> (say ["preferences: changed here, but not saved as the default ({why})"] m, Nil)
+  | other -> (m, Nil).
+preferenceResult token result m = (m, Nil).
+answer ask result = D.Fetch answerToken (D.AnswerPreference ask result).
+encode p = "revision={p.revision} inputBytes={p.inputBytes} outputLines={p.outputLines} historyEntries={p.historyEntries} history={(if p.keepNewest then "keep-newest" else "preserve")}".
+prefText m = "{encode m.prefs}\ninputUsed={longestInput m} outputUsed={count m.out} historyUsed={count m.hist}\nendpoint={m.served}\n".
+# the fields in their order, all present, nothing else
+parsePrefs text = case split " " (trim (firstLine text)) of
+    [r, i, o, h, keep] -> (case (field "revision=" r, field "inputBytes=" i, field "outputLines=" o, field "historyEntries=" h) of
+        (Ok rev, Ok input, Ok out, Ok entries) ->
+          if keep != "history=keep-newest" and keep != "history=preserve" then Err "history must be preserve or keep-newest"
+          else if input <= 0 or out <= 0 or entries < 0 then Err "inputBytes and outputLines must be positive; historyEntries must be nonnegative"
+          else Ok {revision = rev, inputBytes = input, outputLines = out, historyEntries = entries, keepNewest = keep == "history=keep-newest"}
+      | other -> Err "expected revision, inputBytes, outputLines and historyEntries as unsigned decimals")
+  | other -> Err "expected revision inputBytes outputLines historyEntries history, in that order".
+# a saved record's revision, even when the rest is not this Terminal's
+savedRevision text = case split " " (trim (firstLine text)) of
+    r :: rest -> (case field "revision=" r of Ok n -> n | Err why -> 0)
+  | Nil -> 0.
+firstLine text = i = strIndexOf "\n" text; if i < 0 then text else String.sub text 0 i.
+field key word = n = String.len key;
+  if String.len word <= n or String.sub word 0 n != key then Err "expected {key}N" else digits (String.sub word n (String.len word - n)).
+digits s = n = String.len s; if n == 0 or n > 18 then Err "not a number: {s}" else digitsGo s 0 n 0.
+digitsGo : String -> (i : Int | measure (n - i)) -> (n : Int) -> Int -> Result Int String .
+digitsGo s i n acc = if i >= n then Ok acc else
+  c = String.at s i;
+  if c < 48 or c > 57 then Err "not a number: {s}" else digitsGo s (i + 1) n (acc * 10 + c - 48).
+# A write: the whole line, at the current revision. Nothing changes unless all of it fits.
+changed text m = case parsePrefs text of
+    Err why -> Err why
+  | Ok p -> if p.revision != m.prefs.revision then Err "stale revision; the current revision is {m.prefs.revision}"
+    else
+      out = count m.out;
+      hist = count m.hist;
+      if not p.keepNewest and (p.outputLines < out or p.historyEntries < hist)
+        then Err "history=preserve: {out} output lines and {hist} commands are kept now; use history=keep-newest to drop the oldest"
+      else
+        keptHist = take p.historyEntries m.hist;
+        need = max (max (String.len m.input) (String.len m.draft)) (longest keptHist);
+        if p.inputBytes < need then Err "inputBytes {p.inputBytes} would cut a command: {need} bytes are in use"
+        else
+          trimmed = if out > p.outputLines then drop (out - p.outputLines) m.out else m.out;
+          Ok {m | prefs = {p | revision = p.revision + 1}, hist = keptHist, histAt = (if m.histAt >= count keptHist then 0 - 1 else m.histAt), out = trimmed}.
+longestInput m = max (max (String.len m.input) (String.len m.draft)) (longest m.hist).
+longest : (xs : List String | measure xs) -> Int .
+longest xs = case xs of Nil -> 0 | x :: r -> max (String.len x) (longest r).
+max a b = if a > b then a else b.
+schema = "type=TerminalPreferences version=2\ndefaults={encode defaults}\nwrite=the whole line, at the current revision; system processes only; nothing changes unless all of it is valid\ninputBytes=1.. UTF-8 bytes of the input line; never below the current input, draft or a kept command\noutputLines=1.. complete output lines kept\nhistoryEntries=0.. commands kept for recall\nhistory=preserve refuses to go below what is in use; keep-newest drops the oldest output and commands\nread=the line, then inputUsed outputUsed historyUsed\nsaved=a change becomes the default for new Terminals (/services/preferences/terminal)\n".
+
 # ---- the model's output and the view --------------------------------------------
 say lines m = kept = append m.out lines; n = count kept;
-  trimmed = if n > outputLines then drop (n - outputLines) kept else kept;
+  trimmed = if n > m.prefs.outputLines then drop (n - m.prefs.outputLines) kept else kept;
   m2 = {m | out = trimmed};
   if m.follow then bottom m2 else m2.
 view vp m =

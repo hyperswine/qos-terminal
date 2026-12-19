@@ -11,7 +11,7 @@ entry = "src/terminal.fpr"
 target = "qos-portable"
 
 [sdk]
-version = "0.9.2"
+version = "0.9.4"
 
 [permissions]
 "/" = "read"
@@ -19,3 +19,5 @@ version = "0.9.2"
 "/tmp" = "write"
 "/sys/log" = "read"
 "/sys/process" = "read"
+"/run" = "write"
+"/services/run-policy" = "write"
