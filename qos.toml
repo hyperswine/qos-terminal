@@ -3,7 +3,7 @@ manifest = 2
 [app]
 id = "terminal"
 name = "Terminal"
-version = "1.1.0"
+version = "1.1.1"
 kind = "desktop"
 
 [build]
@@ -11,7 +11,7 @@ entry = "src/terminal.fpr"
 target = "qos-portable"
 
 [sdk]
-version = "0.9.4"
+version = "0.9.5"
 
 [permissions]
 "/" = "read"
